@@ -243,6 +243,11 @@ PENDING_SITE_ORDER_BY_USER: Dict[int, str] = {}
 _SITE_CHECKOUT_PUSHED: Dict[str, float] = {}
 _SITE_CHECKOUT_PUSHED_FP: Dict[str, str] = {}
 _SITE_CHECKOUT_DEDUP_SEC = 600.0
+# order_id с сайта, по которым фото «Карточка на заказ» уже ушло админу.
+CUSTOM_CARD_ADMIN_PHOTOS_SENT: set = set()
+TELEGRAM_TEXT_LIMIT = 4096
+TELEGRAM_CAPTION_LIMIT = 1024
+CUSTOM_CARD_SITE_ORIGIN = "https://www.illucards.by"
 USER_FAVORITES: dict = {}
 # Списки избранного в POST /api/sync/state, /api/sync/cart, /api/verify-code (ключ «items» сюда
 # не входит — в sync/cart «items» это корзина). Для POST /api/sync/favorites дополнительно читают «items».
@@ -450,6 +455,7 @@ def _build_state_payload() -> dict:
         "shared_deep_link_orders": SHARED_DEEP_LINK_ORDERS,
         "custom_card_orders": CUSTOM_CARD_ORDERS,
         "cc_counter": int(CC_COUNTER),
+        "custom_card_admin_photos_sent": sorted(CUSTOM_CARD_ADMIN_PHOTOS_SENT),
         **payment_requisites.export_state(),
     }
 
@@ -626,6 +632,13 @@ def _apply_state_payload(data: dict) -> None:
         cc_n = 1
     max_cc = max([0] + [int(x) for x in CUSTOM_CARD_ORDERS.keys()])
     CC_COUNTER = max(cc_n, max_cc + 1)
+    CUSTOM_CARD_ADMIN_PHOTOS_SENT.clear()
+    raw_photos = data.get("custom_card_admin_photos_sent")
+    if isinstance(raw_photos, list):
+        for item in raw_photos:
+            key = str(item or "").strip()
+            if key:
+                CUSTOM_CARD_ADMIN_PHOTOS_SENT.add(key)
     payment_requisites.import_state(data)
 
 
@@ -2155,7 +2168,9 @@ def _normalize_sync_cart_items(
     for x in raw_items:
         if not isinstance(x, dict):
             continue
-        name = str(x.get("name") or x.get("title") or "—").strip() or "—"
+        custom_card = _site_category_is_custom_card(x.get("category"))
+        name_raw = str(x.get("title") or x.get("name") or "—").strip() or "—"
+        name = name_raw if custom_card else name_raw
         ref = str(x.get("ref") or x.get("id") or name).strip()[:120]
         try:
             if prefer_rub:
@@ -2215,7 +2230,7 @@ def _normalize_sync_cart_items(
                 category_order = None
         line_entry: dict = {
             "ref": ref,
-            "name": name[:200],
+            "name": name if custom_card else name[:200],
             "price": max(0, price),
             "qty": qty,
             "from_site": True,
@@ -2228,6 +2243,8 @@ def _normalize_sync_cart_items(
         copies = _cart_line_copy_qty(x)
         if copies > 0:
             line_entry["copyQuantity"] = copies
+        if custom_card:
+            _attach_site_custom_card_fields(line_entry, x)
         out.append(line_entry)
     return out
 
@@ -2392,6 +2409,8 @@ def _reconcile_cart_lines_to_catalog(products: List[dict], lines: List[dict]) ->
         return
     for line in lines:
         if not isinstance(line, dict):
+            continue
+        if _line_is_site_custom_card(line):
             continue
         ref = str(line.get("ref") or "").strip()
         name = str(line.get("name") or "").strip()
@@ -5760,6 +5779,9 @@ def _format_order_items_for_admin(
     cur = str(currency or "BYN").strip().upper() or "BYN"
     rows: List[str] = []
     for x in lines:
+        if _line_is_site_custom_card(x):
+            rows.append(_format_site_custom_card_block(x))
+            continue
         name = _order_line_display_name(x, products)
         p = int(x.get("price") or 0)
         q = int(x.get("qty") or 1)
@@ -5837,9 +5859,7 @@ def _format_admin_order_detail_text(
     if dd:
         parts.extend(["", "📍 Адрес / ФИО / телефон:", dd[:1200]])
     body = "\n".join(parts)
-    if len(body) > 4090:
-        body = body[:4086] + "…"
-    return body
+    return _order_text_limit_or_full(body, 4090, list(o.get("items") or []))
 
 
 def _format_payment_proof_caption(
@@ -5862,8 +5882,11 @@ def _format_payment_proof_caption(
         f"👤 Клиент: {who} · 🆔 {uid} · способ: {pm_ru}\n\n"
     )
     cap = head + body
-    if len(cap) <= 1024:
+    if len(cap) <= TELEGRAM_CAPTION_LIMIT:
         return cap
+    if any(_line_is_site_custom_card(x) for x in list(o.get("items") or []) if isinstance(x, dict)):
+        # Полный состав уходит отдельными сообщениями: подпись чека не режет title.
+        return head.strip()
     reserve = len(head) + 24
     max_body = max(80, 1024 - reserve)
     trimmed = body[: max_body - 1].rstrip() + "…"
@@ -6636,9 +6659,7 @@ def _format_payment_receipt_text(order_id: int, o: dict) -> str:
     )
     lines.append("")
     body = "\n".join(lines)
-    if len(body) > 4090:
-        body = body[:4086] + "…"
-    return body
+    return _order_text_limit_or_full(body, 4090, list(o.get("items") or []))
 
 
 def _kb_payment_receipt() -> InlineKeyboardMarkup:
@@ -6660,12 +6681,14 @@ async def _send_payment_receipt(
         return
     text = _format_payment_receipt_text(order_id, o)
     try:
-        await bot.send_message(
-            chat_id=int(chat_id),
-            text=text,
-            reply_markup=_kb_payment_receipt(),
-            disable_web_page_preview=True,
-        )
+        chunks = _split_telegram_text(text) or [text]
+        for i, chunk in enumerate(chunks):
+            await bot.send_message(
+                chat_id=int(chat_id),
+                text=chunk,
+                reply_markup=_kb_payment_receipt() if i == len(chunks) - 1 else None,
+                disable_web_page_preview=True,
+            )
     except Exception:
         log.exception("чек order_id=%s chat_id=%s", order_id, chat_id)
 
@@ -7335,6 +7358,96 @@ async def _sync_site_order_checkout_complete(order_id: int, order: dict) -> None
         log.exception("site checkout complete sync failed order=%s", ext)
 
 
+async def _send_admin_order_text_chunks(
+    context: ContextTypes.DEFAULT_TYPE, text: str
+) -> None:
+    """Полный состав заказа админу, без обрезки title карточки на заказ."""
+    log = logging.getLogger(__name__)
+    targets = _admin_order_notify_targets() or ([int(ADMIN_ID)] if ADMIN_ID else [])
+    chunks = _split_telegram_text(text) or [str(text or "")]
+    for tgt in targets:
+        for chunk in chunks:
+            if not chunk:
+                continue
+            try:
+                await context.bot.send_message(
+                    chat_id=tgt,
+                    text=chunk,
+                    disable_web_page_preview=True,
+                )
+            except Exception:
+                log.exception("admin order text target=%s", tgt)
+
+
+def _custom_card_photo_caption(order_id: int, line: dict) -> str:
+    name = _custom_card_first_title_part(line)
+    cap = f"Заказ #{int(order_id)} · {name}"
+    if len(cap) <= TELEGRAM_CAPTION_LIMIT:
+        return cap
+    return f"Заказ #{int(order_id)}"
+
+
+async def _send_one_custom_card_photo(bot, chat_id, url: str, caption: str) -> None:
+    """Фото покупателя: sendPhoto, иначе sendDocument, иначе ссылка текстом."""
+    log = logging.getLogger(__name__)
+    try:
+        await bot.send_photo(
+            chat_id=chat_id,
+            photo=url,
+            caption=caption[:TELEGRAM_CAPTION_LIMIT],
+        )
+        return
+    except Exception:
+        log.exception("custom card sendPhoto failed chat=%s", chat_id)
+    try:
+        await bot.send_document(
+            chat_id=chat_id,
+            document=url,
+            caption=caption[:TELEGRAM_CAPTION_LIMIT],
+        )
+        return
+    except Exception:
+        log.exception("custom card sendDocument failed chat=%s", chat_id)
+    try:
+        await bot.send_message(
+            chat_id=chat_id,
+            text=f"{caption}\n{url}",
+            disable_web_page_preview=False,
+        )
+    except Exception:
+        log.exception("custom card photo link failed chat=%s", chat_id)
+
+
+async def _send_site_custom_card_photos_to_admin(
+    context: ContextTypes.DEFAULT_TYPE, order_id: int, order: dict
+) -> None:
+    """После текста заказа — фото каждой карточки на заказ. Повтор того же order_id не шлём."""
+    ext = str(order.get("external_id") or "").strip()
+    dedup = ext or f"bot:{int(order_id)}"
+    if dedup in CUSTOM_CARD_ADMIN_PHOTOS_SENT or order.get("custom_card_photos_sent"):
+        return
+    lines = [
+        x
+        for x in list(order.get("items") or [])
+        if isinstance(x, dict) and _line_is_site_custom_card(x)
+    ]
+    if not lines:
+        return
+    targets = _admin_order_notify_targets() or ([int(ADMIN_ID)] if ADMIN_ID else [])
+    if not targets:
+        return
+    CUSTOM_CARD_ADMIN_PHOTOS_SENT.add(dedup)
+    order["custom_card_photos_sent"] = True
+    save_state()
+    for line in lines:
+        url = _custom_card_photo_url(line)
+        if not url:
+            continue
+        caption = _custom_card_photo_caption(int(order_id), line)
+        for tgt in targets:
+            await _send_one_custom_card_photo(context.bot, tgt, url, caption)
+
+
 async def _finalize_order_submission_to_admin(
     context: ContextTypes.DEFAULT_TYPE,
     uid: int,
@@ -7377,9 +7490,29 @@ async def _finalize_order_submission_to_admin(
     try:
         products = await _get_products(context)
         cap = _format_payment_proof_caption(int(oid), o, int(uid), products)
+        order_text = _format_admin_order_detail_text(int(oid), o, products)
     except Exception:
         log.exception("finalize proof caption uid=%s oid=%s", uid, oid)
         cap = f"📸 Чек оплаты · Заказ #{oid}\n👤 id: {uid}"
+        order_text = ""
+    has_custom = any(
+        _line_is_site_custom_card(x)
+        for x in list(o.get("items") or [])
+        if isinstance(x, dict)
+    )
+    text_sent_separately = False
+    if order_text and (len(cap) > TELEGRAM_CAPTION_LIMIT or (has_custom and order_text not in cap)):
+        try:
+            await _send_admin_order_text_chunks(context, order_text)
+        except Exception:
+            log.exception("finalize admin order text uid=%s oid=%s", uid, oid)
+        cap = f"📸 Чек оплаты · Заказ #{oid}\n👤 id: {uid}"
+        text_sent_separately = True
+    if has_custom and text_sent_separately:
+        try:
+            await _send_site_custom_card_photos_to_admin(context, int(oid), o)
+        except Exception:
+            log.exception("site custom card photos uid=%s oid=%s", uid, oid)
     ok = False
     try:
         ok = await asyncio.wait_for(
@@ -7394,6 +7527,11 @@ async def _finalize_order_submission_to_admin(
         log.exception("finalize admin proof uid=%s oid=%s", uid, oid)
     if not ok:
         return False, "admin_fail"
+    if has_custom and not text_sent_separately:
+        try:
+            await _send_site_custom_card_photos_to_admin(context, int(oid), o)
+        except Exception:
+            log.exception("site custom card photos uid=%s oid=%s", uid, oid)
     try:
         await custom_card_flow.send_attached_custom_cards_to_admin(
             context, int(oid), o
@@ -7625,6 +7763,126 @@ def _cart_line_copy_qty(x: Optional[dict]) -> int:
     return max(0, min(n, 999))
 
 
+def _site_category_is_custom_card(category: object) -> bool:
+    """Сайт помечает карточку на заказ категорией «Карточка на заказ»."""
+    return str(category or "").strip().casefold() == "карточка на заказ"
+
+
+def _line_is_site_custom_card(x: Optional[dict]) -> bool:
+    if not isinstance(x, dict):
+        return False
+    return _site_category_is_custom_card(x.get("category"))
+
+
+def _attach_site_custom_card_fields(line: dict, raw: dict) -> None:
+    """Сохранить полный title, обе цены и фото покупателя. Title не обрезать."""
+    title = str(raw.get("title") or raw.get("name") or line.get("name") or "").strip()
+    if title:
+        line["title"] = title
+        line["name"] = title
+    front = str(raw.get("frontImage") or raw.get("front_image") or line.get("frontImage") or "").strip()
+    if front:
+        line["frontImage"] = front
+    if raw.get("priceByn") is not None:
+        line["priceByn"] = _coerce_card_price_int(raw.get("priceByn"))
+    elif line.get("priceByn") is None and raw.get("price_byn") is not None:
+        line["priceByn"] = _coerce_card_price_int(raw.get("price_byn"))
+    if raw.get("priceRub") is not None:
+        line["priceRub"] = _coerce_card_price_int(raw.get("priceRub"))
+    elif line.get("priceRub") is None and raw.get("price_rub") is not None:
+        line["priceRub"] = _coerce_card_price_int(raw.get("price_rub"))
+    if "copyQuantity" in raw or "copy_quantity" in raw:
+        line["copyQuantity"] = _cart_line_copy_qty(raw)
+        line["copyQuantityPresent"] = True
+
+
+def _custom_card_title(line: dict) -> str:
+    return str(line.get("title") or line.get("name") or "").strip()
+
+
+def _custom_card_title_lines(line: dict) -> List[str]:
+    title = _custom_card_title(line)
+    if not title:
+        return []
+    return title.split(" · ")
+
+
+def _custom_card_first_title_part(line: dict) -> str:
+    parts = _custom_card_title_lines(line)
+    return parts[0].strip() if parts else "Карточка на заказ"
+
+
+def _custom_card_photo_url(line: dict) -> str:
+    raw = str(line.get("frontImage") or line.get("front_image") or "").strip()
+    if not raw:
+        return ""
+    if raw.startswith("/"):
+        return CUSTOM_CARD_SITE_ORIGIN + raw
+    return raw
+
+
+def _custom_card_qty(line: dict) -> int:
+    raw = line.get("qty")
+    if raw is None:
+        raw = line.get("quantity")
+    return _cart_line_qty_coerce(raw if raw is not None else 1)
+
+
+def _custom_card_price_line(line: dict) -> str:
+    qty = _custom_card_qty(line)
+    bits: List[str] = []
+    if line.get("priceByn") is not None:
+        bits.append(f"{_coerce_card_price_int(line.get('priceByn'))} BYN")
+    if line.get("priceRub") is not None:
+        bits.append(f"{_coerce_card_price_int(line.get('priceRub'))} RUB")
+    if not bits:
+        price = _coerce_card_price_int(line.get("price"))
+        cur = str(line.get("line_currency") or "BYN").strip().upper() or "BYN"
+        bits.append(f"{price} {cur}")
+    return f"{qty} шт. × " + " / ".join(bits)
+
+
+def _format_site_custom_card_block(line: dict) -> str:
+    rows = ["🎨 Карточка на заказ"]
+    rows.extend(_custom_card_title_lines(line))
+    rows.append(_custom_card_price_line(line))
+    if line.get("copyQuantityPresent") or "copyQuantity" in line or "copy_quantity" in line:
+        rows.append(f"доп. копии: {_cart_line_copy_qty(line)}")
+    return "\n".join(rows)
+
+
+def _split_telegram_text(text: str, limit: int = TELEGRAM_TEXT_LIMIT) -> List[str]:
+    """Разрезать текст по лимиту Telegram, по возможности по переводам строк."""
+    rest = str(text or "")
+    if not rest:
+        return []
+    if len(rest) <= limit:
+        return [rest]
+    chunks: List[str] = []
+    while rest:
+        if len(rest) <= limit:
+            chunks.append(rest)
+            break
+        cut = rest.rfind("\n", 0, limit + 1)
+        if cut <= 0:
+            cut = limit
+        chunks.append(rest[:cut])
+        rest = rest[cut:]
+        if rest.startswith("\n"):
+            rest = rest[1:]
+    return chunks
+
+
+def _order_text_limit_or_full(text: str, limit: int, lines: Optional[List[dict]] = None) -> str:
+    """Обычный заказ можно укоротить. Title карточки на заказ не обрезать."""
+    body = str(text or "")
+    if len(body) <= limit:
+        return body
+    if any(_line_is_site_custom_card(x) for x in (lines or []) if isinstance(x, dict)):
+        return body
+    return body[: max(0, limit - 1)].rstrip() + "…"
+
+
 def _cart_line_is_custom_order(x: Optional[dict]) -> bool:
     if not isinstance(x, dict):
         return False
@@ -7727,6 +7985,9 @@ def _format_cart_message(
     for x in lines:
         if not isinstance(x, dict):
             continue
+        if _line_is_site_custom_card(x):
+            out.append(_format_site_custom_card_block(x))
+            continue
         name_raw = str(x.get("name") or "—")
         name = name_raw[:200]
         if len(name_raw) > 200:
@@ -7745,9 +8006,7 @@ def _format_cart_message(
         out.append("")
         out.extend(foot_loy)
     s = "\n".join(out)
-    if len(s) > 3900:
-        s = s[:3890] + "…"
-    return s
+    return _order_text_limit_or_full(s, 3900, lines)
 
 
 def _format_login_site_cart_pending_text(
@@ -7787,9 +8046,7 @@ def _format_login_site_cart_pending_text(
         out.append(f"💰 Товары: {goods} {g_cur}; доставка: {d_amt} {d_cur}")
         out.append(f"💰 Итого: {grand_show} {pay_cur}")
     s = "\n".join(out)
-    if len(s) > 3500:
-        s = s[:3490] + "…"
-    return s
+    return _order_text_limit_or_full(s, 3500, lines)
 
 
 def _kb_site_order_confirm_cancel() -> InlineKeyboardMarkup:
@@ -7821,15 +8078,15 @@ async def _send_site_cart_confirm_prompt(
         "Заказ уходит админу только после подтверждения оплаты со скрином чека."
     )
     body = f"{intro}\n\n📦 Ваш заказ\n\n{preview_inner.strip()}"
-    if len(body) > 4090:
-        body = body[:4082] + "…"
     try:
-        await bot.send_message(
-            chat_id=int(uid),
-            text=body,
-            disable_web_page_preview=True,
-            reply_markup=_kb_site_order_confirm_cancel(),
-        )
+        chunks = _split_telegram_text(body) or [body]
+        for i, chunk in enumerate(chunks):
+            await bot.send_message(
+                chat_id=int(uid),
+                text=chunk,
+                disable_web_page_preview=True,
+                reply_markup=_kb_site_order_confirm_cancel() if i == len(chunks) - 1 else None,
+            )
     except Exception:
         log.exception("site cart confirm prompt → user_id=%s", uid)
 
@@ -8263,9 +8520,7 @@ def _format_user_order_detail(order_id: object, o: dict) -> str:
     if dline:
         parts.extend(["", dline])
     body = "\n".join(parts)
-    if len(body) > 4090:
-        body = body[:4086] + "…"
-    return body
+    return _order_text_limit_or_full(body, 4090, list(o.get("items") or []))
 
 
 def _kb_cart(lines: List[dict]) -> InlineKeyboardMarkup:
@@ -8314,6 +8569,9 @@ def _format_checkout_preview_for_user(
         cur = default_cur
     out: List[str] = ["🛒", ""]
     for x in lines:
+        if _line_is_site_custom_card(x):
+            out.append(_format_site_custom_card_block(x))
+            continue
         name_raw = str(x.get("name") or "—")
         name = name_raw[:200]
         if len(name_raw) > 200:
@@ -8363,6 +8621,9 @@ def _format_order_preview_with_delivery(
         "",
     ]
     for x in lines:
+        if _line_is_site_custom_card(x):
+            out.append(_format_site_custom_card_block(x))
+            continue
         name_raw = str(x.get("name") or "—")
         name = name_raw[:200]
         if len(name_raw) > 200:
@@ -8390,9 +8651,7 @@ def _format_order_preview_with_delivery(
         else:
             out.append(f"💰 Итого: {grand_final} RUB")
     s = "\n".join(out)
-    if len(s) > 4000:
-        s = s[:3990] + "…"
-    return s
+    return _order_text_limit_or_full(s, 4000, lines)
 
 
 def _clear_checkout_delivery(user_data: dict) -> None:
@@ -8751,6 +9010,10 @@ def _format_customer_order_line_rows(
         if not isinstance(x, dict):
             continue
         n += 1
+        if _line_is_site_custom_card(x):
+            custom_i += 1
+            out.append(_format_site_custom_card_block(x))
+            continue
         if _cart_line_copy_qty(x) > 0 or _cart_line_is_custom_order(x):
             custom_i += 1
             name = f"Карточка {custom_i}"
@@ -9626,7 +9889,9 @@ def _normalize_deep_link_order(
     for it in raw_items:
         if not isinstance(it, dict):
             continue
-        name = str(it.get("name") or it.get("title") or "—")[:200]
+        custom_card = _site_category_is_custom_card(it.get("category"))
+        name_raw = str(it.get("title") or it.get("name") or "—").strip() or "—"
+        name = name_raw if custom_card else name_raw[:200]
         try:
             qty = int(
                 it.get("qty")
@@ -9660,6 +9925,8 @@ def _normalize_deep_link_order(
             row["category"] = cat
         if copies > 0:
             row["copyQuantity"] = copies
+        if custom_card:
+            _attach_site_custom_card_fields(row, it)
         items_out.append(row)
     if not items_out:
         return None
@@ -10354,9 +10621,7 @@ def _format_site_checkout_order_body(
         out.append(f"🚚 Доставка: {d_label} — {d_amt} {d_cur}")
     out.append(f"💰 Итого: {grand_show} {pay_cur}")
     s = "\n".join(out)
-    if len(s) > 3900:
-        s = s[:3890] + "…"
-    return s
+    return _order_text_limit_or_full(s, 3900, lines)
 
 
 def _site_checkout_payment_message(
@@ -10582,7 +10847,8 @@ async def _present_site_order_checkout_flow(
                 reply_markup=REPLY_KB,
             )
         await _send(START_SITE_TRANSITION_TEXT, reply_markup=REPLY_KB)
-        await _send(body, disable_web_page_preview=True)
+        for chunk in _split_telegram_text(body) or [body]:
+            await _send(chunk, disable_web_page_preview=True)
         queued = False
         try:
             queued = await custom_card_flow.begin_site_custom_cards_queue(
@@ -10933,6 +11199,9 @@ def _format_user_deep_link_order_message(order: dict) -> str:
         "",
     ]
     for x in lines:
+        if _line_is_site_custom_card(x):
+            out.append(_format_site_custom_card_block(x))
+            continue
         name_raw = str(x.get("name") or "—")
         name = name_raw[:200]
         if len(name_raw) > 200:
@@ -10975,9 +11244,7 @@ def _format_user_deep_link_order_message(order: dict) -> str:
     else:
         out.append(f"💰 Итого: {total_show} RUB")
     s = "\n".join(out)
-    if len(s) > 4000:
-        s = s[:3990] + "…"
-    return s
+    return _order_text_limit_or_full(s, 4000, lines)
 
 
 def register_shared_deep_link_order(order_id: str, payload: dict) -> None:
@@ -13133,10 +13400,13 @@ async def on_admin_open_order(
         raise ApplicationHandlerStop
     st = str(o.get("status") or "new")
     products = await _get_products(context)
-    await q.message.reply_text(
-        _format_admin_order_detail_text(oid, o, products),
-        reply_markup=_kb_order_admin_actions(oid, st),
-    )
+    detail = _format_admin_order_detail_text(oid, o, products)
+    chunks = _split_telegram_text(detail) or [detail]
+    for i, chunk in enumerate(chunks):
+        await q.message.reply_text(
+            chunk,
+            reply_markup=_kb_order_admin_actions(oid, st) if i == len(chunks) - 1 else None,
+        )
     raise ApplicationHandlerStop
 
 
@@ -13225,7 +13495,9 @@ async def on_user_order_open(
         ):
             return
         await q.answer()
-        await q.message.reply_text(_format_user_order_detail(oid, o))
+        detail = _format_user_order_detail(oid, o)
+        for chunk in _split_telegram_text(detail) or [detail]:
+            await q.message.reply_text(chunk)
         return
     m2 = re.match(r"^uos:([a-f0-9]{12})$", raw, re.IGNORECASE)
     if not m2:
@@ -13243,7 +13515,9 @@ async def on_user_order_open(
         return
     await q.answer()
     disp = str(rec.get("external_id") or rec.get("id") or "—")
-    await q.message.reply_text(_format_user_order_detail(disp, rec))
+    detail = _format_user_order_detail(disp, rec)
+    for chunk in _split_telegram_text(detail) or [detail]:
+        await q.message.reply_text(chunk)
 
 
 async def on_order_status_buttons(
@@ -14915,8 +15189,8 @@ async def _send_or_edit_admin_payment_proof(
 ) -> bool:
     """Скрин оплаты админу: copy_message → send_photo → forward (без reply в «папку»)."""
     log = logging.getLogger(__name__)
-    if len(caption) > 1024:
-        caption = caption[:1021] + "…"
+    if len(caption) > TELEGRAM_CAPTION_LIMIT:
+        caption = caption[: TELEGRAM_CAPTION_LIMIT - 1] + "…"
     cust_uid = int(o.get("user_id") or 0)
     kb = _admin_order_card_keyboard(order_id, o)
     targets = _admin_order_notify_targets() or ([int(ADMIN_ID)] if ADMIN_ID else [])
