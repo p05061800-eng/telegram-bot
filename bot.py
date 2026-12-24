@@ -10156,9 +10156,13 @@ def _site_checkout_existing_fingerprint(
         return ""
     existing = _find_unpaid_bot_order_by_external_id(int(uid), ref)
     if existing is None and re.fullmatch(r"\d+", ref):
-        pend = _normalize_site_order_ref(PENDING_SITE_ORDER_BY_USER.get(int(uid)))
-        if pend:
-            existing = _find_unpaid_bot_order_by_external_id(int(uid), pend)
+        try:
+            seq = int(ref)
+        except ValueError:
+            seq = 0
+        matched = _shared_site_order_id_for_buyer_seq(int(uid), seq)
+        if matched:
+            existing = _find_unpaid_bot_order_by_external_id(int(uid), matched)
     if existing is None:
         return ""
     po = ORDERS.get(int(existing)) or {}
@@ -10169,21 +10173,15 @@ def _site_checkout_existing_fingerprint(
 
 
 def _site_checkout_push_keys(uid: int, order_ref: Optional[str]) -> List[str]:
-    """Ключи дедупа: UUID, compact UUID, buyer_seq и pending с сайта."""
+    """Ключи дедупа только этого заказа — не чужой pending и не весь пользователь."""
     uid_i = int(uid)
-    keys: List[str] = [f"{uid_i}:"]
+    keys: List[str] = []
     ref = _normalize_site_order_ref(order_ref)
     if ref:
         keys.append(f"{uid_i}:{ref}")
         compact = ref.replace("-", "").lower()
         if compact and compact != ref.lower():
             keys.append(f"{uid_i}:{compact}")
-    pend = _normalize_site_order_ref(PENDING_SITE_ORDER_BY_USER.get(uid_i))
-    if pend:
-        keys.append(f"{uid_i}:{pend}")
-        pend_compact = pend.replace("-", "").lower()
-        if pend_compact and pend_compact != pend.lower():
-            keys.append(f"{uid_i}:{pend_compact}")
     out: List[str] = []
     seen: set = set()
     for k in keys:
@@ -10229,9 +10227,13 @@ def _site_checkout_recently_pushed(
     if ref:
         existing = _find_unpaid_bot_order_by_external_id(int(uid), ref)
         if existing is None and re.fullmatch(r"\d+", ref):
-            pend = _normalize_site_order_ref(PENDING_SITE_ORDER_BY_USER.get(int(uid)))
-            if pend:
-                existing = _find_unpaid_bot_order_by_external_id(int(uid), pend)
+            try:
+                seq = int(ref)
+            except ValueError:
+                seq = 0
+            matched = _shared_site_order_id_for_buyer_seq(int(uid), seq)
+            if matched:
+                existing = _find_unpaid_bot_order_by_external_id(int(uid), matched)
         if existing is not None:
             po = ORDERS.get(int(existing)) or {}
             if not po.get("paid") and not po.get("checkout_submitted_to_admin"):
@@ -10243,31 +10245,56 @@ def _site_checkout_recently_pushed(
     return False
 
 
+def _shared_site_order_id_for_buyer_seq(uid: int, seq: int) -> Optional[str]:
+    """UUID заказа с сайта по buyer_seq — только если номер совпал."""
+    if seq <= 0:
+        return None
+    uid_i = int(uid)
+    for raw in SHARED_DEEP_LINK_ORDERS.values():
+        if not isinstance(raw, dict):
+            continue
+        try:
+            owner = int(raw.get("user_id") or raw.get("telegram_user_id") or 0)
+        except (TypeError, ValueError):
+            owner = 0
+        if owner and owner != uid_i:
+            continue
+        try:
+            got = int(raw.get("buyer_seq") or raw.get("buyerSeq") or 0)
+        except (TypeError, ValueError):
+            got = 0
+        if got != seq:
+            continue
+        oid = _normalize_site_order_ref(raw.get("order_id") or raw.get("id"))
+        if oid:
+            return oid
+    pend = _normalize_site_order_ref(PENDING_SITE_ORDER_BY_USER.get(uid_i))
+    if not pend:
+        return None
+    raw = SHARED_DEEP_LINK_ORDERS.get(pend)
+    if not isinstance(raw, dict):
+        return None
+    try:
+        got = int(raw.get("buyer_seq") or raw.get("buyerSeq") or 0)
+    except (TypeError, ValueError):
+        got = 0
+    return pend if got == seq else None
+
+
 def _resolve_site_order_ref_from_start(uid: int, start_oid: str) -> str:
-    """order_13 из /start → UUID заказа с сайта, если он уже в памяти бота."""
+    """order_13 из /start → UUID этого номера, не предыдущего незакрытого заказа."""
     ref = _normalize_site_order_ref(start_oid)
     if not ref:
         return ref
     if re.fullmatch(r"\d+", ref):
-        pend = _normalize_site_order_ref(PENDING_SITE_ORDER_BY_USER.get(int(uid)))
-        if pend:
-            return pend
         try:
             seq = int(ref)
         except ValueError:
             return ref
-        for raw in SHARED_DEEP_LINK_ORDERS.values():
-            if not isinstance(raw, dict):
-                continue
-            try:
-                if int(raw.get("buyer_seq") or raw.get("buyerSeq") or 0) == seq:
-                    oid = _normalize_site_order_ref(
-                        raw.get("order_id") or raw.get("id")
-                    )
-                    if oid:
-                        return oid
-            except (TypeError, ValueError):
-                continue
+        matched = _shared_site_order_id_for_buyer_seq(int(uid), seq)
+        if matched:
+            return matched
+        return ref
     return ref
 
 
@@ -11053,11 +11080,12 @@ async def _create_order_from_synced_site_cart(
 
 
 async def _fetch_latest_new_site_order_id(uid: int) -> Optional[str]:
-    """Последний заказ со статусом new на сайте (если sync/cart не дошёл до бота)."""
+    """Самый новый заказ со статусом new на сайте (если sync/cart не дошёл до бота)."""
     user_id = int(uid or 0)
     if not user_id:
         return None
-    log = logging.getLogger(__name__)
+    best_id = ""
+    best_seq = -1
     for raw in await _fetch_site_orders_for_user(user_id):
         if not isinstance(raw, dict):
             continue
@@ -11065,17 +11093,26 @@ async def _fetch_latest_new_site_order_id(uid: int) -> Optional[str]:
         if st != "new":
             continue
         oid = str(raw.get("id") or raw.get("order_id") or "").strip()
-        if oid:
-            return oid
-    return None
+        if not oid:
+            continue
+        try:
+            seq = int(raw.get("buyer_seq") or raw.get("buyerSeq") or 0)
+        except (TypeError, ValueError):
+            seq = 0
+        if seq > best_seq or (seq == best_seq and not best_id):
+            best_seq = seq
+            best_id = oid
+    return best_id or None
 
 
 async def _resolve_pending_site_order_id(uid: int) -> Optional[str]:
-    """order_id из памяти бота или последний new-заказ с сайта."""
+    """Сначала самый новый new-заказ с сайта, иначе то что бот запомнил раньше."""
+    latest = await _fetch_latest_new_site_order_id(int(uid))
+    if latest:
+        PENDING_SITE_ORDER_BY_USER[int(uid)] = latest
+        return latest
     oid = (PENDING_SITE_ORDER_BY_USER.get(int(uid)) or "").strip()
-    if oid:
-        return oid
-    return await _fetch_latest_new_site_order_id(int(uid))
+    return oid or None
 
 
 async def _try_present_pending_site_order(
@@ -11232,6 +11269,13 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             reply_markup=_illucards_site_open_markup(uid),
         )
         await msg.reply_text(START_WELCOME_MENU_TEXT, reply_markup=REPLY_KB)
+        return
+    if await _try_present_pending_site_order(
+        msg,
+        context,
+        uid,
+        username=(msg.from_user.username or "").strip().lstrip("@") or None,
+    ):
         return
     if await _maybe_prompt_site_cart_confirmation(
         context.bot, uid, context.user_data, intro_kind="draft"
