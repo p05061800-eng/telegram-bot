@@ -2216,6 +2216,7 @@ def _normalize_sync_cart_items(
         line_entry: dict = {
             "ref": ref,
             "name": name[:200],
+            "site_title": name[:200],
             "price": max(0, price),
             "qty": qty,
             "from_site": True,
@@ -2416,7 +2417,10 @@ def _reconcile_cart_lines_to_catalog(products: List[dict], lines: List[dict]) ->
             p = _find_product_by_catalog_name(products, ref)
         if p:
             line["ref"] = _product_ref_for_callback(p, _global_product_index(products, p))
-            line["name"] = str(p.get("name") or name or "—")[:200]
+            if not _cart_line_is_custom_order(line) and not line.get("custom_order"):
+                line["name"] = str(p.get("name") or name or "—")[:200]
+            elif not line.get("site_title"):
+                line["site_title"] = name[:200]
             line["category"] = str(p.get("category") or "Без категории")
             co = _parse_category_order_value(p.get("category_order"))
             line["category_order"] = (
@@ -9670,6 +9674,7 @@ def _normalize_deep_link_order(
         copies = _cart_line_copy_qty(it)
         row = {
             "name": name,
+            "site_title": name[:200],
             "price": price,
             "qty": qty,
             "ref": ref,

@@ -588,7 +588,39 @@ def _item_is_custom_order(it: dict) -> bool:
 
 def _site_custom_meta(it: dict) -> Optional[dict]:
     raw = it.get("custom_order") or it.get("customOrder")
-    return raw if isinstance(raw, dict) else None
+    if isinstance(raw, dict) and raw:
+        return raw
+    hint = str(it.get("site_title") or "").strip()
+    if not hint and "·" in str(it.get("name") or ""):
+        hint = str(it.get("name") or "").strip()
+    if hint and "·" in hint:
+        parsed = _meta_from_site_cart_title(hint)
+        return parsed if parsed else None
+    return None
+
+
+def _meta_from_site_cart_title(text: str) -> Optional[dict]:
+    """Разобрать строку корзины с сайта: «название · вселенная · персонажи · …»."""
+    raw = str(text or "").strip()
+    if not raw or "·" not in raw:
+        return None
+    parts = [p.strip() for p in raw.split("·") if p.strip()]
+    if len(parts) < 2:
+        return None
+    title = parts[0][:80]
+    universe = parts[1][:80] if len(parts) > 1 else ""
+    characters = parts[2][:240] if len(parts) > 2 else ""
+    description = parts[3][:400] if len(parts) > 3 else ""
+    return {
+        "title": title,
+        "universe": universe,
+        "customUniverse": "",
+        "characters": characters,
+        "description": description,
+        "photoUrl": "",
+        "cardNumber": "",
+        "stats": [],
+    }
 
 
 def _site_line_photo_url(it: dict) -> str:
@@ -625,7 +657,10 @@ def _site_line_builder_complete(it: dict) -> bool:
         chars = str(meta.get("characters") or "").strip()
         title = str(meta.get("title") or "").strip()
         return len(chars) >= 2 and bool(photo) and len(title) >= 2
-    if it.get("from_site") and photo and len(str(it.get("name") or "")) > 12:
+    site_title = str(it.get("site_title") or "").strip()
+    name = str(it.get("name") or "").strip()
+    label = site_title or name
+    if it.get("from_site") and photo and "·" in label and len(label) > 14:
         return True
     return False
 
@@ -685,11 +720,18 @@ def _import_site_custom_order_lines(
         copies = max(0, copies)
         card_no += 1
         oid = _next_cc_id()
-        title = str(meta.get("title") or it.get("name") or "Карточка на заказ")[:200]
+        display_name = str(
+            it.get("site_title") or meta.get("title") or it.get("name") or ""
+        ).strip()
+        title = str(meta.get("title") or display_name or "Карточка на заказ")[:200]
+        if title.strip().lower() == "карточка на заказ" and display_name:
+            title = display_name[:200]
         desc = str(meta.get("description") or "").strip()[:1500]
         idea = _idea_from_site_meta(meta) if meta else ""
-        if not idea:
-            idea = str(it.get("name") or "")[:900]
+        if not idea and display_name and "·" in display_name:
+            idea = _idea_from_site_meta(_meta_from_site_cart_title(display_name) or {})
+        if not idea and display_name and display_name.lower() != "карточка на заказ":
+            idea = display_name[:900]
         try:
             number = int(str(meta.get("cardNumber") or meta.get("card_number") or "0"))
         except (TypeError, ValueError):
