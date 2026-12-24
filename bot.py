@@ -11372,6 +11372,8 @@ def _message_looks_like_payment_requisites(text: str) -> bool:
         "📸 Отправьте скрин оплаты",
         "После оплаты нажмите",
         "9112 3810 0954 6243",
+        "5144 2102 0126 0883",
+        "4916 9896 7357 2128",
         "DANIL PARFIONAU",
         "DANIIL PARFIONAU",
     )

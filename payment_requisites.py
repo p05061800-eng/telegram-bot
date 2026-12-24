@@ -87,7 +87,7 @@ def export_state() -> dict:
 
 
 def import_state(blob: Optional[dict]) -> None:
-    """Подхватить реквизиты из постоянного состояния. Пустой список сохраняется."""
+    """Подхватить реквизиты из постоянного состояния. БСБ и Приорбанк добавляются, если их нет."""
     global REQUISITES, CRYPTO_ENABLED, REQ_SEQ, _STATE_READY
     data = blob if isinstance(blob, dict) else {}
     if "payment_requisites" not in data:
@@ -103,13 +103,42 @@ def import_state(blob: Optional[dict]) -> None:
             norm = normalize_requisite(item)
             if norm:
                 cleaned.append(norm)
-    REQUISITES = cleaned
+    REQUISITES = _ensure_pinned_cards(cleaned)
     CRYPTO_ENABLED = bool(data.get("payment_crypto_enabled", True))
     try:
         REQ_SEQ = max(1, int(data.get("payment_req_seq") or 1))
     except (TypeError, ValueError):
         REQ_SEQ = 1
     _STATE_READY = True
+
+
+def _card_digits(value: object) -> str:
+    return re.sub(r"\D", "", str(value or ""))
+
+
+def _ensure_pinned_cards(cleaned: List[dict]) -> List[dict]:
+    """БСБ и Приорбанк остаются в оплате, даже если в сохранённом состоянии их ещё нет."""
+    pinned = [r for r in DEFAULT_REQUISITES if r["id"] in ("bsb_card", "prior_card")]
+    by_id = {str(item.get("id") or ""): item for item in cleaned}
+    have_digits = {_card_digits(item.get("value")) for item in cleaned}
+    for pin in pinned:
+        digits = _card_digits(pin["value"])
+        existing = by_id.get(pin["id"])
+        if existing:
+            if _card_digits(existing.get("value")) != digits:
+                existing["value"] = pin["value"]
+            existing["recipient"] = pin["recipient"]
+            existing["active"] = True
+            continue
+        if digits in have_digits:
+            for item in cleaned:
+                if _card_digits(item.get("value")) == digits:
+                    item["recipient"] = pin["recipient"]
+                    item["active"] = True
+            continue
+        cleaned.append(deepcopy(pin))
+        have_digits.add(digits)
+    return cleaned
 
 
 def ensure_loaded() -> None:
