@@ -5777,10 +5777,30 @@ def _format_order_items_for_admin(
 ) -> str:
     cur = str(currency or "BYN").strip().upper() or "BYN"
     rows: List[str] = []
+    custom_i = 0
     for x in lines:
-        name = _order_line_display_name(x, products)
         p = int(x.get("price") or 0)
         q = int(x.get("qty") or 1)
+        copies = _cart_line_copy_qty(x)
+        if _cart_line_is_custom_order(x):
+            custom_i += 1
+            meta = custom_card_flow.line_builder_meta(x)
+            desc = str((meta or {}).get("description") or "").strip()
+            field_lines = custom_card_flow.format_create_page_field_lines(meta, description=desc)
+            cp = _cart_line_copy_unit_price(p)
+            sub = p * q + cp * copies
+            rows.append(f"• Карточка {custom_i}")
+            for fl in field_lines:
+                rows.append(f"  {fl}")
+            if copies > 0:
+                rows.append(
+                    f"  — {q} полноценн. × {p} {cur}"
+                    f" + {copies} коп. × {cp} {cur} = {sub} {cur}"
+                )
+            else:
+                rows.append(f"  — {q} полноценн. × {p} {cur} = {sub} {cur}")
+            continue
+        name = _order_line_display_name(x, products)
         sub = p * q
         rows.append(f"• {name} — {q} шт. × {p} {cur} = {sub} {cur}")
     return "\n".join(rows) if rows else "—"
@@ -8821,16 +8841,33 @@ def _format_customer_order_line_rows(
         n += 1
         if _cart_line_copy_qty(x) > 0 or _cart_line_is_custom_order(x):
             custom_i += 1
-            co = x.get("custom_order") if isinstance(x.get("custom_order"), dict) else None
-            title = str((co or {}).get("title") or "").strip()
-            num = str((co or {}).get("cardNumber") or (co or {}).get("card_number") or "").strip()
-            if title:
-                name = f"{title} №{num}" if num else title
+            meta = custom_card_flow.line_builder_meta(x)
+            desc = str((meta or {}).get("description") or "").strip()
+            field_lines = custom_card_flow.format_create_page_field_lines(meta, description=desc)
+            tail = _order_line_qty_price_tail(x, g_cur)
+            has_fields = bool(
+                str(meta.get("title") or "").strip()
+                or str(meta.get("characters") or "").strip()
+                or str(
+                    meta.get("universe")
+                    or meta.get("customUniverse")
+                    or meta.get("custom_universe")
+                    or ""
+                ).strip()
+            )
+            if has_fields:
+                out.append(f"{n}. Карточка {custom_i}")
+                for fl in field_lines:
+                    out.append(f"   {fl}")
+                out.append(f"   {tail}")
             else:
-                name = str(x.get("name") or "").strip()[:120] or f"Карточка {custom_i}"
+                site_title = str(x.get("site_title") or x.get("name") or "").strip()
+                name = site_title[:200] if site_title else f"Карточка {custom_i}"
+                out.append(f"{n}. Карточка {custom_i} — {name}")
+                out.append(f"   {tail}")
         else:
             name = _order_line_display_name(x, products)
-        out.append(f"{n}. {name} — {_order_line_qty_price_tail(x, g_cur)}")
+            out.append(f"{n}. {name} — {_order_line_qty_price_tail(x, g_cur)}")
     return out
 
 

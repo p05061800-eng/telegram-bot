@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import re
 import time
+from copy import deepcopy
 from datetime import datetime, timezone
 from typing import List, Optional
 
@@ -333,6 +334,16 @@ def _card_header(d: dict) -> str:
 
 
 def _brief_block(source: dict) -> str:
+    if source.get("from_site_builder") or isinstance(source.get("builder_meta"), dict):
+        try:
+            card_index = int(source.get("card_no") or 0)
+        except (TypeError, ValueError):
+            card_index = 0
+        meta = _meta_from_brief_source(source)
+        desc = str(source.get("description") or "").strip()
+        return format_create_page_summary(
+            meta, card_index=card_index, description=desc, include_stats=True
+        )
     parts: List[str] = []
     try:
         number = int(source.get("card_no") or 0)
@@ -665,32 +676,100 @@ def _site_line_builder_complete(it: dict) -> bool:
     return False
 
 
+def line_builder_meta(it: dict) -> dict:
+    """Метаданные конструктора с сайта для строки корзины/заказа."""
+    raw = _site_custom_meta(it)
+    return raw if isinstance(raw, dict) else {}
+
+
+def _shown_universe(meta: dict) -> str:
+    custom = str(meta.get("customUniverse") or meta.get("custom_universe") or "").strip()
+    if custom:
+        return custom
+    return str(meta.get("universe") or "").strip()
+
+
+def format_create_page_field_lines(
+    meta: Optional[dict], *, description: str = "", include_stats: bool = True
+) -> List[str]:
+    """Пункты как в сайдбаре /create: Вселенная, Персонаж, Название, Номер, …"""
+    m = meta if isinstance(meta, dict) else {}
+    lines: List[str] = [
+        f"Вселенная: {_shown_universe(m) or '—'}",
+        f"Персонаж: {str(m.get('characters') or '').strip() or '—'}",
+        f"Название: {str(m.get('title') or '').strip() or '—'}",
+        f"Номер: {str(m.get('cardNumber') or m.get('card_number') or '').strip() or '—'}",
+    ]
+    desc = (description or str(m.get("description") or "")).strip()
+    if desc:
+        lines.append(f"Описание: {desc[:700]}")
+    if include_stats:
+        stats = m.get("stats")
+        if isinstance(stats, list):
+            stat_lines: List[str] = []
+            for row in stats:
+                if not isinstance(row, dict):
+                    continue
+                sn = str(row.get("name") or "").strip()
+                sv = str(row.get("value") or "").strip()
+                if sn or sv:
+                    stat_lines.append(f"{sn or '—'}: {sv or '—'}")
+            if stat_lines:
+                lines.append("Характеристики: " + ", ".join(stat_lines[:8]))
+    return lines
+
+
+def format_create_page_summary(
+    meta: Optional[dict],
+    *,
+    card_index: int = 0,
+    description: str = "",
+    include_stats: bool = True,
+) -> str:
+    """Блок «Карточка N» + пункты конструктора (как на сайте)."""
+    out: List[str] = []
+    if card_index > 0:
+        out.append(f"Карточка {card_index}")
+    out.extend(
+        format_create_page_field_lines(
+            meta, description=description, include_stats=include_stats
+        )
+    )
+    return "\n".join(out)
+
+
+def _meta_from_brief_source(source: dict) -> dict:
+    stored = source.get("builder_meta")
+    if isinstance(stored, dict) and stored:
+        return stored
+    meta: dict = {
+        "title": str(source.get("card_title") or "").strip(),
+        "description": str(source.get("description") or "").strip(),
+        "characters": "",
+        "universe": "",
+        "customUniverse": "",
+        "cardNumber": "",
+        "stats": [],
+    }
+    try:
+        no = int(source.get("card_no") or 0)
+    except (TypeError, ValueError):
+        no = 0
+    if no > 0:
+        meta["cardNumber"] = str(no)
+    idea = str(source.get("idea") or "").strip()
+    if idea:
+        for row in idea.splitlines():
+            line = row.strip()
+            if line.startswith("Вселенная:"):
+                meta["universe"] = line.split(":", 1)[1].strip()
+            elif line.startswith("Персонаж") and ":" in line:
+                meta["characters"] = line.split(":", 1)[1].strip()
+    return meta
+
+
 def _idea_from_site_meta(meta: dict) -> str:
-    uni = str(
-        meta.get("customUniverse")
-        or meta.get("custom_universe")
-        or meta.get("universe")
-        or ""
-    ).strip()
-    chars = str(meta.get("characters") or "").strip()
-    parts: List[str] = []
-    if uni:
-        parts.append(f"Вселенная: {uni}")
-    if chars:
-        parts.append(f"Персонажи: {chars}")
-    stats = meta.get("stats")
-    if isinstance(stats, list):
-        stat_lines = []
-        for row in stats:
-            if not isinstance(row, dict):
-                continue
-            sn = str(row.get("name") or "").strip()
-            sv = str(row.get("value") or "").strip()
-            if sn or sv:
-                stat_lines.append(f"{sn or '—'}: {sv or '—'}")
-        if stat_lines:
-            parts.append("Характеристики:\n" + "\n".join(stat_lines[:8]))
-    return "\n".join(parts)[:1500]
+    return format_create_page_summary(meta, card_index=0, include_stats=True)[:1500]
 
 
 def _import_site_custom_order_lines(
@@ -745,6 +824,7 @@ def _import_site_custom_order_lines(
             "photo_file_id": "",
             "photo_url": _abs_site_photo_url(_site_line_photo_url(it)),
             "people": [],
+            "builder_meta": deepcopy(meta) if meta else {},
             "idea": idea,
             "card_title": title,
             "description": desc,
