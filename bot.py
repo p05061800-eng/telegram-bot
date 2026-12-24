@@ -6739,6 +6739,56 @@ def _order_has_payment_proof(o: dict) -> bool:
     )
 
 
+def _clear_stale_payment_proof_markers(o: dict) -> None:
+    """Сбросить «чек отправлен», если файла нет — иначе клиент застревает на ожидании."""
+    if not isinstance(o, dict) or o.get("paid"):
+        return
+    if _order_has_payment_proof(o):
+        return
+    if not o.get("payment_proof_submitted"):
+        return
+    o.pop("payment_proof_submitted", None)
+    o.pop("payment_proof_admin_chat_id", None)
+    o.pop("payment_proof_admin_message_id", None)
+    o.pop("checkout_submitted_to_admin", None)
+    o.pop("delivery_details_parts", None)
+    o.pop("delivery_details", None)
+
+
+def _awaiting_admin_payment_review(o: dict) -> bool:
+    if not isinstance(o, dict) or o.get("paid"):
+        return False
+    if not _order_has_payment_proof(o):
+        return False
+    return bool(
+        o.get("checkout_submitted_to_admin")
+        or o.get("payment_proof_admin_message_id")
+    )
+
+
+async def _prompt_payment_proof_upload(
+    q: CallbackQuery,
+    uid: int,
+    ud: dict,
+    oid: int,
+    o: dict,
+) -> None:
+    _clear_stale_payment_proof_markers(o)
+    _bind_proof_upload_session(uid, ud, int(oid))
+    pm = ud.pop("payment_pending_method", None)
+    if pm:
+        o["payment_pending_method"] = pm
+    _clear_crypto_auto_watch(o, uid)
+    _clear_checkout_delivery(ud)
+    try:
+        await q.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    await q.message.reply_text(
+        PAY_PROOF_REQUEST, reply_markup=_kb_proof_step_back()
+    )
+
+
 def _recover_payment_proof_on_order(uid: int, oid: int) -> bool:
     """Подтянуть proof_file_id в заказ перед отправкой админу (после рестарта / рассинхрона)."""
     try:
@@ -14673,11 +14723,32 @@ async def _continue_payment_sequence(
     if progress.get("pending_method"):
         ud["payment_pending_method"] = progress["pending_method"]
     users_touch(uid, "payment")
-    if screen in ("already_paid", "already_proof"):
-        await q.message.reply_text(
-            MSG_ORDER_ALREADY_PAID_TOAST if screen == "already_paid" else PAY_PROOF_WAIT,
-            reply_markup=REPLY_KB,
-        )
+    if screen == "already_paid":
+        await q.message.reply_text(MSG_ORDER_ALREADY_PAID_TOAST, reply_markup=REPLY_KB)
+        save_state()
+        return
+    if screen == "already_proof":
+        _clear_stale_payment_proof_markers(o)
+        if _awaiting_admin_payment_review(o):
+            await q.message.reply_text(PAY_PROOF_WAIT, reply_markup=REPLY_KB)
+        else:
+            try:
+                await _prompt_payment_proof_upload(q, uid, ud, int(oid), o)
+            except Exception:
+                logging.getLogger(__name__).exception(
+                    "already_proof re-prompt uid=%s oid=%s", uid, oid
+                )
+                await q.message.reply_text(PAY_PROOF_WAIT, reply_markup=REPLY_KB)
+        save_state()
+        return
+    if screen == "need_proof":
+        _clear_stale_payment_proof_markers(o)
+        try:
+            await _prompt_payment_proof_upload(q, uid, ud, int(oid), o)
+        except Exception:
+            logging.getLogger(__name__).exception(
+                "need_proof prompt uid=%s oid=%s", uid, oid
+            )
         save_state()
         return
     text, markup = _payment_screen_content(progress, screen)
@@ -14728,7 +14799,8 @@ async def on_payment_nav(
         if o.get("paid"):
             await q.message.reply_text(MSG_ORDER_ALREADY_PAID_TOAST, reply_markup=REPLY_KB)
             return
-        if o.get("payment_proof_submitted") and not o.get("paid"):
+        _clear_stale_payment_proof_markers(o)
+        if _awaiting_admin_payment_review(o):
             await q.message.reply_text(PAY_PROOF_WAIT, reply_markup=REPLY_KB)
             return
         if action == "support":
@@ -14904,47 +14976,25 @@ async def _on_payment_paid_body(
         lines=_cart_get_lines_uid(int(uid), ud),
         meta=_get_site_pending_meta(int(uid), ud),
     )
+    _clear_stale_payment_proof_markers(o)
     save_state()
     if o.get("paid"):
         await q.message.reply_text(MSG_ORDER_ALREADY_PAID_TOAST, reply_markup=REPLY_KB)
         return
-    if (
-        o.get("payment_proof_submitted")
-        and not o.get("paid")
-        and o.get("payment_proof_admin_message_id")
-    ):
+    if _awaiting_admin_payment_review(o):
         await q.message.reply_text(PAY_PROOF_WAIT, reply_markup=REPLY_KB)
         return
-    if o.get("payment_proof_submitted") and not o.get("checkout_submitted_to_admin"):
+    if _order_has_payment_proof(o) and not o.get("checkout_submitted_to_admin"):
         await q.message.reply_text(_postpaid_shipping_prompt_for_order(o))
         _bind_postpaid_thread_oid(uid, ud, int(oid), persist=False)
         _user_state_bucket(uid)["awaiting_postpaid_shipping"] = int(oid)
         asyncio.create_task(asyncio.to_thread(save_state))
         return
-    if (
-        o.get("payment_proof_submitted")
-        and not o.get("paid")
-        and o.get("checkout_submitted_to_admin")
-    ):
-        await q.message.reply_text(PAY_PROOF_WAIT, reply_markup=REPLY_KB)
-        return
-    _bind_proof_upload_session(uid, ud, int(oid))
     try:
-        save_state()
+        await _prompt_payment_proof_upload(q, uid, ud, int(oid), o)
     except Exception:
-        log.exception("on_payment_paid proof session save uid=%s oid=%s", uid, oid)
-    pm = ud.pop("payment_pending_method", None)
-    if pm:
-        o["payment_pending_method"] = pm
-    _clear_crypto_auto_watch(o, uid)
-    _clear_checkout_delivery(ud)
-    try:
-        await q.message.edit_reply_markup(reply_markup=None)
-    except Exception:
-        pass
-    await q.message.reply_text(
-        PAY_PROOF_REQUEST, reply_markup=_kb_proof_step_back()
-    )
+        log.exception("on_payment_paid proof prompt uid=%s oid=%s", uid, oid)
+        raise
     try:
         save_state()
     except Exception:
