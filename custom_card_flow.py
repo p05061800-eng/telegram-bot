@@ -178,13 +178,31 @@ async def send_attached_custom_cards_to_admin(context, site_oid: int, site_order
             f"{_brief_block(order)}\n"
             f"Полноценных: {order.get('qty') or 1}, копий (−50%): {order.get('copies') or 0}"
         )
-        await B._broadcast_admin_message(
-            context,
-            photo_file_id=str(order.get("photo_file_id") or "") or None,
-            caption=cap,
-            reply_markup=_kb_admin_order(oid),
-            log_tag="custom_card_with_site_order",
-        )
+        photo_fid = str(order.get("photo_file_id") or "").strip() or None
+        photo_url = str(order.get("photo_url") or "").strip() or None
+        if photo_fid:
+            await B._broadcast_admin_message(
+                context,
+                photo_file_id=photo_fid,
+                caption=cap,
+                reply_markup=_kb_admin_order(oid),
+                log_tag="custom_card_with_site_order",
+            )
+        elif photo_url:
+            await B._broadcast_admin_message(
+                context,
+                photo_file_id=photo_url,
+                caption=cap,
+                reply_markup=_kb_admin_order(oid),
+                log_tag="custom_card_with_site_order",
+            )
+        else:
+            await B._broadcast_admin_message(
+                context,
+                text=cap,
+                reply_markup=_kb_admin_order(oid),
+                log_tag="custom_card_with_site_order",
+            )
         order["admin_notified"] = True
         changed = True
     if changed:
@@ -568,6 +586,149 @@ def _item_is_custom_order(it: dict) -> bool:
     return copies > 0
 
 
+def _site_custom_meta(it: dict) -> Optional[dict]:
+    raw = it.get("custom_order") or it.get("customOrder")
+    return raw if isinstance(raw, dict) else None
+
+
+def _site_line_photo_url(it: dict) -> str:
+    meta = _site_custom_meta(it)
+    if meta:
+        u = str(meta.get("photoUrl") or meta.get("photo_url") or "").strip()
+        if u:
+            return u
+    return str(
+        it.get("front_image") or it.get("frontImage") or it.get("image") or ""
+    ).strip()
+
+
+def _abs_site_photo_url(url: str) -> str:
+    u = str(url or "").strip()
+    if not u:
+        return ""
+    if u.startswith("http://") or u.startswith("https://"):
+        return u[:500]
+    B = _b()
+    base = str(B._illucards_site_base_url() or "https://www.illucards.by").rstrip("/")
+    if u.startswith("/"):
+        return f"{base}{u}"[:500]
+    return f"{base}/{u}"[:500]
+
+
+def _site_line_builder_complete(it: dict) -> bool:
+    """Данные уже заполнены на сайте — не спрашивать в Telegram."""
+    if not _item_is_custom_order(it):
+        return False
+    meta = _site_custom_meta(it)
+    photo = _site_line_photo_url(it)
+    if meta:
+        chars = str(meta.get("characters") or "").strip()
+        title = str(meta.get("title") or "").strip()
+        return len(chars) >= 2 and bool(photo) and len(title) >= 2
+    if it.get("from_site") and photo and len(str(it.get("name") or "")) > 12:
+        return True
+    return False
+
+
+def _idea_from_site_meta(meta: dict) -> str:
+    uni = str(
+        meta.get("customUniverse")
+        or meta.get("custom_universe")
+        or meta.get("universe")
+        or ""
+    ).strip()
+    chars = str(meta.get("characters") or "").strip()
+    parts: List[str] = []
+    if uni:
+        parts.append(f"Вселенная: {uni}")
+    if chars:
+        parts.append(f"Персонажи: {chars}")
+    stats = meta.get("stats")
+    if isinstance(stats, list):
+        stat_lines = []
+        for row in stats:
+            if not isinstance(row, dict):
+                continue
+            sn = str(row.get("name") or "").strip()
+            sv = str(row.get("value") or "").strip()
+            if sn or sv:
+                stat_lines.append(f"{sn or '—'}: {sv or '—'}")
+        if stat_lines:
+            parts.append("Характеристики:\n" + "\n".join(stat_lines[:8]))
+    return "\n".join(parts)[:1500]
+
+
+def _import_site_custom_order_lines(
+    uid: int, items: list, *, pay_oid: Optional[int] = None
+) -> int:
+    """Сохранить карточки на заказ из конструктора сайта (без опроса в чате)."""
+    B = _b()
+    card_no = 0
+    imported = 0
+    for it in items or []:
+        if not isinstance(it, dict) or not _site_line_builder_complete(it):
+            continue
+        meta = _site_custom_meta(it) or {}
+        try:
+            qty = int(it.get("qty") if it.get("qty") is not None else it.get("quantity") or 1)
+        except (TypeError, ValueError):
+            qty = 1
+        try:
+            copies = int(
+                it.get("copyQuantity")
+                if it.get("copyQuantity") is not None
+                else it.get("copy_quantity") or 0
+            )
+        except (TypeError, ValueError):
+            copies = 0
+        qty = max(1, qty)
+        copies = max(0, copies)
+        card_no += 1
+        oid = _next_cc_id()
+        title = str(meta.get("title") or it.get("name") or "Карточка на заказ")[:200]
+        desc = str(meta.get("description") or "").strip()[:1500]
+        idea = _idea_from_site_meta(meta) if meta else ""
+        if not idea:
+            idea = str(it.get("name") or "")[:900]
+        try:
+            number = int(str(meta.get("cardNumber") or meta.get("card_number") or "0"))
+        except (TypeError, ValueError):
+            number = 0
+        order = {
+            "id": oid,
+            "kind": "custom_card",
+            "user_id": int(uid),
+            "username": "",
+            "full_name": "",
+            "photo_file_id": "",
+            "photo_url": _abs_site_photo_url(_site_line_photo_url(it)),
+            "people": [],
+            "idea": idea,
+            "card_title": title,
+            "description": desc,
+            "qty": qty,
+            "copies": copies,
+            "catalog_ref": str(it.get("ref") or it.get("id") or "")[:120],
+            "catalog_name": title,
+            "card_no": number if number > 0 else card_no,
+            "attached_to_site": True,
+            "from_site_builder": True,
+            "delivery": "",
+            "address": "",
+            "status": "new",
+            "created_at": _now_iso(),
+            "history": [{"at": _now_iso(), "event": "imported_site_builder"}],
+            "approved_at": None,
+        }
+        B.CUSTOM_CARD_ORDERS[int(oid)] = order
+        if pay_oid is not None:
+            _link_custom_card_to_site_order(int(pay_oid), int(oid))
+        imported += 1
+    if imported:
+        B.save_state()
+    return imported
+
+
 def _current_queue_item(d: dict) -> Optional[dict]:
     queue = d.get("queue") if isinstance(d.get("queue"), list) else []
     try:
@@ -808,11 +969,8 @@ async def begin_custom_card_flow(
 async def begin_site_custom_cards_queue(
     bot, uid: int, items: list, *, pay_oid: Optional[int] = None
 ) -> bool:
-    """После заказа с сайта: опрос по каждой карточке на заказ отдельно.
-
-    Обычные карточки в том же заказе не спрашиваем. Оплату всего заказа
-    открываем после последней карточки на заказ.
-    """
+    """После заказа с сайта: опрос только если данных нет в конструкторе сайта."""
+    imported = _import_site_custom_order_lines(int(uid), list(items or []), pay_oid=pay_oid)
     queue = []
     regular_n = 0
     for it in items or []:
@@ -820,6 +978,8 @@ async def begin_site_custom_cards_queue(
             continue
         if not _item_is_custom_order(it):
             regular_n += 1
+            continue
+        if _site_line_builder_complete(it):
             continue
         try:
             qty = int(it.get("qty") if it.get("qty") is not None else it.get("quantity") or 1)

@@ -2228,6 +2228,20 @@ def _normalize_sync_cart_items(
         copies = _cart_line_copy_qty(x)
         if copies > 0:
             line_entry["copyQuantity"] = copies
+        lk = str(x.get("lineKey") or x.get("line_key") or "").strip()[:80]
+        if lk:
+            line_entry["line_key"] = lk
+        img = str(
+            x.get("frontImage")
+            or x.get("front_image")
+            or x.get("image")
+            or ""
+        ).strip()
+        if img:
+            line_entry["front_image"] = img[:500]
+        co = x.get("customOrder") or x.get("custom_order")
+        if isinstance(co, dict) and co:
+            line_entry["custom_order"] = deepcopy(co)
         out.append(line_entry)
     return out
 
@@ -8753,7 +8767,13 @@ def _format_customer_order_line_rows(
         n += 1
         if _cart_line_copy_qty(x) > 0 or _cart_line_is_custom_order(x):
             custom_i += 1
-            name = f"Карточка {custom_i}"
+            co = x.get("custom_order") if isinstance(x.get("custom_order"), dict) else None
+            title = str((co or {}).get("title") or "").strip()
+            num = str((co or {}).get("cardNumber") or (co or {}).get("card_number") or "").strip()
+            if title:
+                name = f"{title} №{num}" if num else title
+            else:
+                name = str(x.get("name") or "").strip()[:120] or f"Карточка {custom_i}"
         else:
             name = _order_line_display_name(x, products)
         out.append(f"{n}. {name} — {_order_line_qty_price_tail(x, g_cur)}")
@@ -9660,6 +9680,20 @@ def _normalize_deep_link_order(
             row["category"] = cat
         if copies > 0:
             row["copyQuantity"] = copies
+        lk = str(it.get("lineKey") or it.get("line_key") or "").strip()[:80]
+        if lk:
+            row["line_key"] = lk
+        img = str(
+            it.get("frontImage")
+            or it.get("front_image")
+            or it.get("image")
+            or ""
+        ).strip()
+        if img:
+            row["front_image"] = img[:500]
+        co = it.get("customOrder") or it.get("custom_order")
+        if isinstance(co, dict) and co:
+            row["custom_order"] = deepcopy(co)
         items_out.append(row)
     if not items_out:
         return None
